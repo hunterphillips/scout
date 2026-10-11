@@ -247,6 +247,16 @@ async function startJob(b, tabId, path, documentId) {
   return { jobId: working.jobId, epoch: working.visitEpoch, before };
 }
 
+/** Focus a page with remembered links and wait for them; `shown` is the state and results frames since the focus. */
+async function returnTo(b, tabId, path, documentId) {
+  const before = b.panel().length;
+  b.focus(tabId, path, documentId);
+  await until(() => b.panel().slice(before).some((f) => f.type === "results"), `the remembered links for ${path}`);
+  const shown = () => b.panel().slice(before).filter((f) => f.type === "state" || f.type === "results");
+  const results = shown().find((f) => f.type === "results");
+  return { jobId: results.jobId, epoch: results.visitEpoch, results, shown };
+}
+
 /** Wait for the `results` frame of `jobId`. */
 async function resultsOf(b, jobId, ms = 40_000) {
   await until(() => b.panel().some((f) => f.type === "results" && f.jobId === jobId), `results for ${jobId}`, ms);
@@ -328,16 +338,18 @@ describe.skipIf(!BUILT)("recommendation jobs e2e: B10 outcomes and B11 click aut
 
     // B11 click authorization, through the real processes: the link resolves while the visit is current...
     expect(await openLink(b, { visitEpoch: epoch, jobId, candidateId: "c0" })).toMatchObject({ ok: true, target: { href: `${SITE}/docs/alpha` } });
-    // ...and is refused after a tab switch (same URL, so the new visit gets the cached answer under a new job).
+    // ...and is refused after a tab switch (same URL, so the new visit gets the page's links under a new job).
     const pageNow = `/docs/page-${page}`;
-    const t = await startJob(b, 9, pageNow);
-    expect((await resultsOf(b, t.jobId)).status).toBe("ok");
+    const t = await returnTo(b, 9, pageNow);
+    expect(t.results.status).toBe("ok");
     expect(await openLink(b, { visitEpoch: epoch, jobId, candidateId: "c0" })).toMatchObject({ ok: false, code: "stale_revision" });
     // A document switch in that tab: the tab's link is refused.
-    const d = await startJob(b, 9, pageNow, "D-other");
-    expect((await resultsOf(b, d.jobId)).status).toBe("ok");
+    const d = await returnTo(b, 9, pageNow, "D-other");
+    expect(d.results.status).toBe("ok");
     expect(await openLink(b, { visitEpoch: t.epoch, jobId: t.jobId, candidateId: "c0" })).toMatchObject({ ok: false, code: "stale_revision" });
     expect(await openLink(b, { visitEpoch: d.epoch, jobId: d.jobId, candidateId: "c1" })).toMatchObject({ ok: true, target: { href: `${SITE}/docs/bravo` } });
+    // Its settle finds the answer fresh and starts nothing.
+    await until(() => b.diagEvents().some((e) => e.event === "job_skipped" && e.epoch === d.epoch && e.reason === "fresh"), "the fresh skip");
     // An app switch keeps the link: it resolves while away and back in Chrome on the same page.
     const before = b.panel().length;
     const eventsBefore = b.diagEvents().length;
@@ -494,6 +506,38 @@ describe.skipIf(!BUILT)("recommendation jobs e2e: B10 outcomes and B11 click aut
     expect(events().filter((e) => ["results_cleared", "job_started", "job_cancelled", "visit_change"].includes(e))).toEqual([]);
     b.dns.set("loopback");
   }, 60_000);
+
+  it("a return to a page shows its links before the dwell ends; the quiet re-check sends no state frame and replaces them in place", async () => {
+    // Verification never gets an answer: each pick is kept on its source URL after the 4 s budget.
+    b.dns.set("hang");
+    setMode("ok");
+    const path = nextPage();
+    const first = await startJob(b, 8, path);
+    expect((await resultsOf(b, first.jobId)).items.map((i) => i.candidateId)).toEqual(["c0", "c1"]);
+    // The user reads another issue: what a job for the page would see has changed.
+    await capturePage(b, 7, "https://linear.app/acme/issue/ENG-8/refunds", "D-issue-8", `${TITLE}-8`, `${BODY}-8`);
+    // The re-check's answer keeps c0 alone: other picks.
+    setMode("duplicate");
+    const eventsBefore = b.diagEvents().length;
+    const back = await returnTo(b, 8, path);
+    expect(back.results).toMatchObject({ status: "ok", visitEpoch: back.epoch, items: [{ candidateId: "c0" }, { candidateId: "c1" }] });
+    expect(back.jobId).not.toBe(first.jobId);
+    expect(await openLink(b, { visitEpoch: back.epoch, jobId: back.jobId, candidateId: "c1" })).toMatchObject({ ok: true, target: { href: `${SITE}/docs/bravo` } });
+    const events = () => b.diagEvents().slice(eventsBefore).filter((e) => e.epoch === back.epoch);
+    await until(() => events().some((e) => e.event === "job_finished" && e.quiet === true), "the quiet re-check to finish", 40_000);
+    // The links were published at the visit start, before its dwell settled.
+    const names = events().map((e) => e.event);
+    expect(names.indexOf("job_finished")).toBeLessThan(names.indexOf("dwell_settled"));
+    expect(events().find((e) => e.event === "job_finished")).toMatchObject({ restored: true, termination: "not_launched" });
+    expect(events().find((e) => e.event === "job_started")).toMatchObject({ quiet: true });
+    // After the visit's idle, only results frames: the restored links, then the re-check's in place.
+    const shown = back.shown();
+    expect(shown.map((f) => (f.type === "state" ? `${f.status}:${f.visitEpoch}` : `results:${f.jobId === back.jobId ? "restored" : "recheck"}`))).toEqual([`idle:${back.epoch}`, "results:restored", "results:recheck"]);
+    expect(shown.at(-1)).toMatchObject({ status: "ok", visitEpoch: back.epoch, items: [{ candidateId: "c0" }] });
+    expect(await openLink(b, { visitEpoch: back.epoch, jobId: back.jobId, candidateId: "c1" })).toMatchObject({ ok: false, code: "stale_revision" });
+    expect(await openLink(b, { visitEpoch: back.epoch, jobId: shown.at(-1).jobId, candidateId: "c0" })).toMatchObject({ ok: true, target: { href: `${SITE}/docs/alpha` } });
+    b.dns.set("loopback");
+  }, 90_000);
 
   it("B10 timeout: an agent that never answers ends at the deadline with error timeout", async () => {
     const t0 = Date.now();
