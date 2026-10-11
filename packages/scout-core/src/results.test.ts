@@ -169,6 +169,56 @@ describe("result registry", () => {
     expect(registry.resolveLink(link())).toEqual({ ok: false, code: "stale_revision" });
   });
 
+  it("a background job leaves the held result's links resolving until it publishes; then the old job's links are stale", () => {
+    const { registry, heard } = setup();
+    registry.publish(ok());
+    expect(registry.beginJob("job-2", { background: true })).toEqual({ ok: true });
+    expect(registry.resolveLink(link())).toMatchObject({ ok: true });
+    // The held job may still publish while the background job runs.
+    expect(registry.publish(ok())).toEqual({ ok: true });
+    expect(registry.publish(ok({ jobId: "job-2", items: [{ candidateId: "c3", title: "t", reason: "r", href: `${ORIGIN}/c3`, hostname: "docs.example.com" }] } as Partial<PublishedResult>))).toEqual({ ok: true });
+    expect(registry.current()?.jobId).toBe("job-2");
+    expect(registry.resolveLink(link())).toEqual({ ok: false, code: "stale_revision" });
+    expect(registry.resolveLink(link({ jobId: "job-2", candidateId: "c3" }))).toMatchObject({ ok: true, href: `${ORIGIN}/c3` });
+    // Published, it is the current job: the one it replaced can no longer publish.
+    expect(registry.publish(ok())).toEqual({ ok: false, code: "stale_job" });
+    expect(heard.map((e) => e.kind)).toEqual(["published", "published", "published"]);
+  });
+
+  it("an abandoned background job's late result is refused stale_job, and the held result's links still resolve", () => {
+    const { registry } = setup();
+    registry.publish(ok());
+    registry.beginJob("job-2", { background: true });
+    registry.abandon("job-2");
+    expect(registry.publish(ok({ jobId: "job-2" }))).toEqual({ ok: false, code: "stale_job" });
+    expect(registry.current()?.jobId).toBe("job-1");
+    expect(registry.resolveLink(link())).toMatchObject({ ok: true });
+    // Abandoning another job id leaves a pending background job alone.
+    registry.beginJob("job-3", { background: true });
+    registry.abandon("job-2");
+    expect(registry.publish(ok({ jobId: "job-3" }))).toEqual({ ok: true });
+  });
+
+  it("a clear, a new visit, a newer beginJob, or another background job forgets the pending background job", () => {
+    const { registry, state } = setup();
+    registry.beginJob("job-2", { background: true });
+    registry.clear("job_replaced");
+    expect(registry.publish(ok({ jobId: "job-2" }))).toEqual({ ok: false, code: "stale_job" });
+
+    registry.beginJob("job-3", { background: true });
+    state.visit = { visitEpoch: 5, origin: ORIGIN };
+    expect(registry.publish(ok({ visitEpoch: 5, jobId: "job-3" }))).toEqual({ ok: false, code: "stale_job" });
+
+    registry.beginJob("job-4", { background: true });
+    registry.beginJob("job-5");
+    expect(registry.publish(ok({ visitEpoch: 5, jobId: "job-4" }))).toEqual({ ok: false, code: "stale_job" });
+
+    registry.beginJob("job-6", { background: true });
+    registry.beginJob("job-7", { background: true });
+    expect(registry.publish(ok({ visitEpoch: 5, jobId: "job-6" }))).toEqual({ ok: false, code: "stale_job" });
+    expect(registry.publish(ok({ visitEpoch: 5, jobId: "job-7" }))).toEqual({ ok: true });
+  });
+
   it("clear drops the result once and tells listeners", () => {
     const { registry, heard } = setup();
     expect(registry.clear("visit_changed")).toBe(false);

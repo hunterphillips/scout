@@ -2,16 +2,24 @@
 //
 // The pipeline publishes one result per job; the registry holds at most one, for the current
 // visit. Each job is announced first (`beginJob`), which makes it the visit's current job; a
-// newer `beginJob` replaces it, and a `clear` or a new visit forgets it. The registry refuses a
-// result for another core instance, a visit that is no longer current (a late job, a paused or
-// disconnected core), a job that is not the current one (a replaced job, or none begun), another
-// origin than the visit's, or an origin Chrome no longer grants, so neither a late job nor a
-// replaced one can overwrite a newer answer. A result of the current job replaces the one held.
+// newer `beginJob` replaces it, and a `clear` or a new visit forgets it. A background job
+// (`beginJob(jobId, {background: true})`, the scheduler's quiet re-check while links are shown)
+// is the visit's pending job instead: the current job, and so the held result's links, stay as
+// they are until it publishes, which makes it the current job; `abandon` forgets it when it ends
+// without publishing. One background job is pending at most: a newer `beginJob` of either kind, a
+// `clear` or a new visit forgets it. The registry refuses a result for another core instance, a
+// visit that is no longer current (a late job, a paused or disconnected core), a job that is
+// neither the current one nor the pending background one (a replaced or abandoned job, or none
+// begun), another origin than the visit's, or an origin Chrome no longer grants, so neither a
+// late job nor a replaced one can overwrite a newer answer. A result of either job replaces the
+// one held.
 //
 // Ordering (the scheduler's contract with the side panel): the panel resets a visit's results
 // on every `state` frame for that visit except `working` for the same job, so a job's state frames
 // must all go out before its result. For a job the scheduler emits `working{jobId}`, then the
-// visit's `idle` when the job ends, and only then calls `publish`. Any `idle` (or `resendState`)
+// visit's `idle` when the job ends, and only then calls `publish`; a background job and a
+// restored answer send no state frame at all (the panel takes a `results` frame for its current
+// visit while it shows links or nothing). Any `idle` (or `resendState`)
 // for the same visit after the publish wipes the panel's results while the registry still
 // holds them, and a later click on one is answered from the registry only if it is still held.
 //
@@ -76,7 +84,7 @@ export type PublishRefusal =
   | "stale_instance"
   /** Not the current visit, or no visit is current (paused, disconnected, stopped). */
   | "stale_visit"
-  /** Not the visit's current job: a newer `beginJob` replaced it, or none was begun since the last clear. */
+  /** Neither the visit's current job nor its pending background job: a newer `beginJob` replaced it, it was abandoned, or none was begun since the last clear. */
   | "stale_job"
   /** Not the current visit's origin. */
   | "wrong_origin"
@@ -113,21 +121,26 @@ export interface ClearOptions {
 
 export interface ResultRegistry {
   /**
-   * Make `jobId` the current visit's job, replacing any earlier one: from now on only its result
-   * may be published, and only a held result of it resolves links. Refused (`stale_visit`) when
-   * no visit is current. The job is forgotten on `clear` and when the visit changes.
+   * Make `jobId` the current visit's job, replacing any earlier one and any pending background
+   * job: from now on only its result may be published, and only a held result of it resolves
+   * links. With `background`, `jobId` is the visit's pending job instead: the current job and the
+   * held result's links stay, and either job may publish. Refused (`stale_visit`) when no visit
+   * is current. Both are forgotten on `clear` and when the visit changes.
    */
-  beginJob(jobId: string): { ok: true } | { ok: false; code: "stale_visit" };
+  beginJob(jobId: string, options?: { background?: boolean }): { ok: true } | { ok: false; code: "stale_visit" };
   /**
    * Hold `result` as the current one and tell listeners; returns why not when refused. Checks,
    * in order: `stale_instance`, `stale_visit`, `stale_job`, `wrong_origin`, `not_permitted`,
-   * `invalid`. Call it only after the job's state frames (`working`, then the visit's `idle`):
-   * a later `idle` or `resendState` for the visit wipes the panel's results (see the header).
+   * `invalid`. A result of the pending background job makes it the current job. Call it only
+   * after the job's state frames (`working`, then the visit's `idle`), if it has any: a later
+   * `idle` or `resendState` for the visit wipes the panel's results (see the header).
    */
   publish(result: PublishedResult): { ok: true } | { ok: false; code: PublishRefusal };
+  /** Forget `jobId` if it is the pending background job (it ended without publishing). */
+  abandon(jobId: string): void;
   /** The result held, hrefs included (a copy). */
   current(): PublishedResult | null;
-  /** Drop the result held and forget the current job; returns whether a result was held. */
+  /** Drop the result held and forget the current and pending jobs; returns whether a result was held. */
   clear(reason: string, options?: ClearOptions): boolean;
   /** The re-checked target for a clicked candidate. */
   resolveLink(request: LinkRequest): LinkResolution;
@@ -177,6 +190,8 @@ export function createResultRegistry(options: ResultRegistryOptions): ResultRegi
   let held: PublishedResult | null = null;
   /** The current job and the visit it was begun for; it counts only while that visit is current. */
   let job: { jobId: string; visitEpoch: number } | null = null;
+  /** The pending background job, the same way; it becomes `job` when it publishes. */
+  let background: { jobId: string; visitEpoch: number } | null = null;
   const listeners = new Set<(event: ResultsEvent) => void>();
 
   const notify = (event: ResultsEvent): void => {
@@ -196,7 +211,8 @@ export function createResultRegistry(options: ResultRegistryOptions): ResultRegi
     if (r.coreInstanceId !== options.coreInstanceId) return "stale_instance";
     const visit = options.activeVisit();
     if (visit === null || visit.visitEpoch !== r.visitEpoch) return "stale_visit";
-    if (job === null || job.visitEpoch !== visit.visitEpoch || job.jobId !== r.jobId) return "stale_job";
+    const is = (j: typeof job): boolean => j !== null && j.visitEpoch === visit.visitEpoch && j.jobId === r.jobId;
+    if (!is(job) && !is(background)) return "stale_job";
     if (visit.origin !== r.origin) return "wrong_origin";
     if (!options.isPermitted(r.origin)) return "not_permitted";
     if (!PanelStateSchema.safeParse(toFrame(r)).success) return "invalid";
@@ -226,13 +242,15 @@ export function createResultRegistry(options: ResultRegistryOptions): ResultRegi
   };
 
   return {
-    beginJob(jobId) {
+    beginJob(jobId, beginOptions = {}) {
       const visit = options.activeVisit();
       if (visit === null) {
         diagnostics?.event("results_job_refused", { code: "stale_visit" });
         return { ok: false, code: "stale_visit" };
       }
-      job = { jobId, visitEpoch: visit.visitEpoch };
+      background = null;
+      if (beginOptions.background === true) background = { jobId, visitEpoch: visit.visitEpoch };
+      else job = { jobId, visitEpoch: visit.visitEpoch };
       return { ok: true };
     },
     publish(result) {
@@ -240,6 +258,10 @@ export function createResultRegistry(options: ResultRegistryOptions): ResultRegi
       if (code !== null) {
         diagnostics?.event("results_refused", { status: result.status, epoch: result.visitEpoch, code });
         return { ok: false, code };
+      }
+      if (background !== null && background.jobId === result.jobId) {
+        job = background;
+        background = null;
       }
       held = copy(result);
       diagnostics?.event("results_published", {
@@ -251,8 +273,12 @@ export function createResultRegistry(options: ResultRegistryOptions): ResultRegi
       return { ok: true };
     },
     current: () => (held === null ? null : copy(held)),
+    abandon(jobId) {
+      if (background?.jobId === jobId) background = null;
+    },
     clear(reason, clearOptions = {}) {
       job = null;
+      background = null;
       if (held === null) return false;
       const { visitEpoch } = held;
       held = null;
