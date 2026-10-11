@@ -105,9 +105,11 @@ files are listed below, each with **Revoke**.
 
 On a site with suggestions on, **Page** shows up to three links after the job finishes.
 While the job runs, three dots pulse where the links will go. When there are no links, or
-something is wrong, a short line says so. A link opens in a new tab only when you click it; Scout runs no
-job for the page it opened, and when you return to a page within 15 minutes its links come
-back without a new job. **Activity**
+something is wrong, a short line says so. A link opens in a new tab only when you click it,
+and Scout runs no job for the page it opened. When you return to a page, its last links
+appear at once. Scout checks again in the background when the pages you've read, the
+site's files or your agent setup have changed, or after 15 minutes away. The links change
+only when it finds different ones. **Activity**
 lists problems first, then your agent's reads. **Settings** has Pause, the **Agent** row
 (every installed agent Scout finds, **Claude Code**, **Codex** or **Pi**; picking one applies at
 once, with no restart), the switch that lets your agent see the current site and the

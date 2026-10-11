@@ -81,13 +81,20 @@ and reads a frozen snapshot of its visit instead.
    candidate links and checks for agent files.
 3. If suggestions are on for the site, the scheduler starts a recommendation job. The core
    runs one job at a time. A visit change cancels it, and the new visit gets one
-   replacement. A page's answer is kept for 15 min after its visit ends: a later visit to
-   it with the same catalog, approvals, grant and profile gets the answer back with no job.
-   A page Scout opened from its own links gets no job for 15 min. The job's recent activity
-   never includes the current page (other pages on the same site are included), and a
-   capture of the current page never cancels or replaces its job.
-4. The scheduler's states run `beginJob → working → take → run → idle → publish`. Every
-   stage checks that the visit is still current.
+   replacement. A page Scout opened from its own links gets no job and shows no links for
+   15 min. The job's recent activity never includes the current page (other pages on the
+   same site are included), and a capture of the current page never cancels or replaces
+   its job.
+
+   Two stores keep a page's links. Page memory holds the last links shown for each page.
+   When the page is the current visit again, they appear at once, before the dwell. The
+   resume cache holds each answer for 15 min after the page's visit ends, keyed by
+   everything the job used: catalog, recent activity, approvals, grant and profile. When
+   the key matches, no job runs. When anything changed, a quiet job runs behind the links
+   shown. It sends the panel no state, and only an answer with different picks replaces
+   the links. An empty, failed or cancelled answer leaves them as they are.
+4. The scheduler's states run `beginJob → working → take → run → idle → publish`. A quiet
+   job skips `working` and `idle`. Every stage checks that the visit is still current.
 5. The job adapter launches a fresh agent process with Scout's MCP tools and any tools the
    user selected in the agent profile. The agent returns 1 to 3 picks or `empty`.
 6. The core validates each pick against the catalog and verifies at most three same-origin
@@ -115,6 +122,10 @@ and reads a frozen snapshot of its visit instead.
 - Suggestions are a separate per-site switch ("Suggest on <host>"), off by default.
 - The agent's read of browser context (current site and recent activity) is a separate
   switch in Settings, off by default.
+- A page's remembered links and their reasons stay in the core's memory until the core
+  restarts or Scout pauses. Losing a site's permission, or turning its suggestions off,
+  drops that site's. Withdrawing page capture drops the links built from recent activity.
+  Page text still leaves the activity buffer after 15 min.
 
 ## Integration seam
 
@@ -195,7 +206,8 @@ The main events are `catalog_discover`, `catalog_cache`, `job_started`, `job_fin
 | Fetch pacing | Serial per origin, honours crawl delay; 128 requests and 90 s per window |
 | Target verification | ≤3 targets in parallel, 4 s each |
 | Activity buffer | ≤10 pages, 15 min TTL; 300-char title, 8 KiB text, URL ≤2048 chars |
-| Job tokens | ≤256 live; page answers 15 min, ≤32 |
+| Job tokens | ≤256 live |
+| Page answers | Fresh answers 15 min after the visit, ≤32; remembered links ≤32 pages, until restart, pause, or the site's permission or suggestions are lost |
 | Read audit | 200 entries |
 | Panel commands | 10 s expiry; 256-entry ack route map |
 | Shutdown | 5 s deadline, then forced release |
