@@ -28,9 +28,11 @@
 // result may have been dropped on the way to a connection that is still current.
 //
 // Ordering: the side panel drops a visit's results on any `state` frame for that visit other
-// than `working` for the same job. So the coordinator (or the job scheduler) emits a job's
-// `working{jobId}` and then the visit's `idle` before the result is published; an `idle` or
-// `resendState` for the same visit after the publish wipes the panel's results.
+// than `working` for the same job. So the coordinator (or the job scheduler) emits a visible
+// job's `working{jobId}` and then the visit's `idle` before the result is published; a page's
+// restored links and a quiet re-check send no state frame after the visit's idle
+// (jobScheduler.ts). An `idle` or `resendState` for the same visit after the publish wipes the
+// panel's results.
 
 import { GRANT_DESTINATIONS_MAX, isHttpsOrigin, type CapabilityConflict, type PanelAck, type PanelAgents, type PanelAudit, type PanelCommand, type PanelState } from "@scout/contracts";
 import type { GrantWrite } from "./agentApi/grants.js";

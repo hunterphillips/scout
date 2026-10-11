@@ -169,7 +169,7 @@ describe("job wiring: process ownership and the agent profile", () => {
       coreInstanceId: "core-test",
       clock: systemClock,
       diagnostics,
-      results: { beginJob: () => ({ ok: true }), publish: (r: unknown) => (published.push(r), { ok: true }) } as never,
+      results: { beginJob: () => ({ ok: true }), publish: (r: unknown) => (published.push(r), { ok: true }), abandon: () => {}, current: () => null } as never,
       snapshots: () => null,
       coordinator: () =>
         ({

@@ -1366,12 +1366,14 @@ describe("coordinator results", () => {
 
 describe("coordinator: recommendation job hooks", () => {
   type Call = [string, ...unknown[]];
-  function recordingJobs(destinations: readonly string[] = []) {
+  function recordingJobs(destinations: readonly string[] = [], panel: () => PanelState | undefined = () => undefined) {
     const calls: Call[] = [];
     const jobs: NonNullable<CoordinatorOptions["jobs"]> = {
       isEnabled: (origin) => destinations.includes(new URL(origin).host),
       onSettled: (visit, catalog, settledAt) => void calls.push(["onSettled", visit.epoch, catalog.result.ok, settledAt]),
       onVisitChanged: () => void calls.push(["onVisitChanged"]),
+      // With the last panel frame sent when it was called.
+      onVisitShown: (visit) => void calls.push(["onVisitShown", visit.epoch, panel()]),
       onPause: () => void calls.push(["onPause"]),
       onSensorLost: () => void calls.push(["onSensorLost"]),
       onPermissionsChanged: () => void calls.push(["onPermissionsChanged"]),
@@ -1391,8 +1393,9 @@ describe("coordinator: recommendation job hooks", () => {
   function visitingWithJobs(source: CatalogSource, destinations: readonly string[] = []) {
     const caps = fakeCapabilities();
     caps.capabilities.resolveCatalog = async () => catalogOf(source);
-    const rec = recordingJobs(destinations);
-    const s = setup({ capabilities: caps.capabilities, jobs: rec.jobs });
+    let s!: ReturnType<typeof setup>;
+    const rec = recordingJobs(destinations, () => s.panel.at(-1));
+    s = setup({ capabilities: caps.capabilities, jobs: rec.jobs });
     const c = s.connect();
     s.chrome();
     c.observe(s.focus());
@@ -1449,7 +1452,7 @@ describe("coordinator: recommendation job hooks", () => {
     const names = () => s.calls.map((c) => c[0]);
     s.calls.length = 0;
     s.c.observe(s.focus({ url: "https://docs.stripe.com/billing" }));
-    expect(names()).toEqual(["onVisitChanged"]);
+    expect(names()).toEqual(["onVisitChanged", "onVisitShown"]);
     s.calls.length = 0;
     s.grant(s.c);
     expect(names()).toEqual(["onPermissionsChanged"]);
@@ -1468,6 +1471,24 @@ describe("coordinator: recommendation job hooks", () => {
     s.calls.length = 0;
     s.coordinator.stop();
     expect(names()).toEqual(["stop"]);
+  });
+
+  it("onVisitShown comes after the new visit's idle went out, and never for no visit, while paused, or without a sensor", () => {
+    const s = visitingWithJobs("fresh");
+    s.calls.length = 0;
+    s.c.observe(s.focus({ url: "https://docs.stripe.com/billing" }));
+    const epoch = s.coordinator.tracker.epoch;
+    expect(s.calls.filter((c) => c[0] === "onVisitShown")).toEqual([
+      ["onVisitShown", epoch, { type: "state", status: "idle", visitEpoch: epoch, detail: "docs.stripe.com", permitted: true }],
+    ]);
+    s.calls.length = 0;
+    // An unpermitted page ends the visit: no visit to show.
+    s.c.observe(s.focus({ url: "https://example.com/" }));
+    s.coordinator.handleNativeCommand({ type: "pause" }, STDIO);
+    s.c.observe(s.focus({ url: "https://docs.stripe.com/a" }));
+    s.coordinator.handleNativeCommand({ type: "resume" }, STDIO);
+    s.c.disconnect();
+    expect(s.calls.filter((c) => c[0] === "onVisitShown")).toEqual([]);
   });
 
   it("activity expiring or being cleared moves the store revision but never reaches the scheduler as an accept", () => {
@@ -1526,6 +1547,7 @@ describe("coordinator: recommendation job hooks", () => {
         forwarded.push("onVisitChanged");
         scheduler.onVisitChanged();
       },
+      onVisitShown: (visit) => scheduler.onVisitShown(visit),
       onPause: () => scheduler.onPause(),
       onSensorLost: () => scheduler.onSensorLost(),
       onPermissionsChanged: () => scheduler.onPermissionsChanged(),
@@ -1540,7 +1562,7 @@ describe("coordinator: recommendation job hooks", () => {
       clock: s.clock,
       diagnostics,
       destinations: ["docs.stripe.com"],
-      results: { beginJob: () => ({ ok: true }), publish: () => ({ ok: true }) } as never,
+      results: { beginJob: () => ({ ok: true }), publish: () => ({ ok: true }), abandon: () => {}, current: () => null } as never,
       snapshots: () => snapshots as never,
       view: {
         visit: () => s.coordinator.shownVisit(),

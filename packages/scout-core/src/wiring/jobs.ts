@@ -26,7 +26,8 @@
 // scheduler (`onProfileChanged`: the running job is cancelled `superseded` and the visit's one
 // replacement starts on the new adapter, budget permitting), and clears the
 // resume cache (its key already carries the fingerprint and tools revision, so an old entry could
-// not match; clearing just frees it). The replaced adapter is closed (`abortAll`) and awaited at
+// not match; clearing just frees it). The scheduler's page memory is kept: a return to a page
+// shows its links and re-checks them on the new profile. The replaced adapter is closed (`abortAll`) and awaited at
 // close. An edit that leaves the profile unusable leaves no adapter: jobs are `unavailable`.
 // The side panel's agent choice (`set_agent`) writes the profile through `switchAgent`
 // (agents/profileSwitch.ts) only while the core holds the lock, and the watcher swaps the adapter

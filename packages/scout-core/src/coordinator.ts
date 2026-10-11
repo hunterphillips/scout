@@ -37,7 +37,9 @@
 // Recommendation jobs (jobScheduler.ts, `jobs`): the pass's catalog goes to the scheduler with
 // the settle time (its 30 s budget starts at the settle) as soon as it resolves, and the
 // scheduler hears visit changes, pause, sensor loss (and a replacing sensor), applied
-// permissions, accepted activity (new content only), and stop. It shows a job through
+// permissions, accepted activity (new content only), and stop. Once a new visit's idle has gone
+// out (not paused, a sensor live), `onVisitShown` lets it publish the page's remembered links
+// before the dwell, with no state frame after that idle. It shows a job through
 // `showWorking` / `showIdle`, which emit only for the current, shown visit. Whether a visit's
 // host is recommendation-enabled is in `agentView()`, asked of the scheduler (its
 // `config.destinations` are the one source); without a scheduler nothing is enabled.
@@ -97,7 +99,7 @@ export interface CoordinatorConfig {
 /** What the coordinator tells the job scheduler. */
 export type CoordinatorJobs = Pick<
   JobScheduler,
-  "onSettled" | "onVisitChanged" | "onPause" | "onSensorLost" | "onPermissionsChanged" | "onActivityAccepted" | "stop" | "isEnabled"
+  "onSettled" | "onVisitChanged" | "onVisitShown" | "onPause" | "onSensorLost" | "onPermissionsChanged" | "onActivityAccepted" | "stop" | "isEnabled"
 >;
 
 export interface CoordinatorOptions {
@@ -283,6 +285,8 @@ export function createCoordinator(options: CoordinatorOptions): Coordinator {
     else if (!paused && liveClient !== null) dwell.arm(change.visit);
     if (paused || liveClient === null) return;
     emit(idleState(change.epoch, change.visit));
+    // After the idle: the page's remembered links go out as a results frame the panel keeps.
+    if (change.visit !== null) jobs?.onVisitShown(change.visit);
   };
 
   /** Another app in front, or back: only an unsettled dwell is affected (see the header). */

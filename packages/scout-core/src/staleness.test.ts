@@ -375,7 +375,8 @@ describe("B11: a tab or document switch at every stage refuses the old visit's r
         const { epoch, jobId } = await reach(c, "click");
         const before = c.frames.length;
         doSwitch(c);
-        expect(c.results.current()).toBeNull();
+        // The old visit's result is gone; the same page's links come back for the new visit, under a new job.
+        expect(c.results.current()).toMatchObject({ visitEpoch: c.coordinator.tracker.epoch, jobId: expect.not.stringMatching(`^${jobId}$`) });
         // The side panel is told: the state for the new visit (or none) replaces the old one.
         const state = c.frames.slice(before).filter((f) => f.type === "state");
         expect(state.length).toBeGreaterThan(0);
@@ -475,7 +476,8 @@ describe("an app switch keeps the page's links: the job carries on, and the retu
     c.away();
     c.back(10, "doc-n");
     expect(c.coordinator.tracker.epoch).toBeGreaterThan(epoch);
-    expect(c.results.current()).toBeNull();
+    // The same page's links come back for the new visit, under a new job.
+    expect(c.results.current()).toMatchObject({ visitEpoch: c.coordinator.tracker.epoch, jobId: expect.not.stringMatching(`^${jobId}$`) });
     expect(c.named("results_cleared")).toEqual([expect.objectContaining({ epoch, reason: "visit_changed" })]);
     expect(await c.openLink({ visitEpoch: epoch, jobId: jobId!, candidateId: "c0" })).toMatchObject({ ok: false, code: "stale_revision" });
     // The new page gets its own visit: idle at once, a pass after the dwell.

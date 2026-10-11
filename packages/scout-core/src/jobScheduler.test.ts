@@ -211,9 +211,16 @@ function harness(overrides: Partial<JobSchedulerOptions> & { coreInstanceId?: st
     ...schedulerOverrides,
   });
   const settle = (at = clock.t, c: CatalogResolution = catalog()) => scheduler.onSettled(world.visit!, c, at);
+  /** A visit change as the coordinator makes it: the scheduler hears it, the new visit's idle goes out, then `onVisitShown`. */
+  const go = (path: string, epoch: number): void => {
+    world.visit = { ...world.visit!, url: `${ORIGIN}${path}`, epoch } as ActiveVisit;
+    scheduler.onVisitChanged();
+    frames.push({ type: "state", status: "idle", visitEpoch: epoch, permitted: true });
+    scheduler.onVisitShown(world.visit);
+  };
   const named = (name: string) => events.filter((e) => e.name === name).map((e) => e.fields);
   const states = () => frames.filter((f) => f.type === "state" || f.type === "results").map((f) => (f.type === "state" ? `${f.status}${f.jobId ? `:${f.jobId}` : ""}` : `results:${f.status}:${f.jobId}`));
-  return { clock, world, events, named, frames, states, results, scheduler, channel, settle, agent: a, releases, registry, verified };
+  return { clock, world, events, named, frames, states, results, scheduler, channel, settle, go, agent: a, releases, registry, verified };
 }
 
 const ok = (ids: string[]): Ending => ({ status: "ok", items: ids.map((id) => ({ id, reason: `fits ${id}` })) });
@@ -847,26 +854,29 @@ describe("job scheduler: discards", () => {
 });
 
 describe("job scheduler: resume cache", () => {
-  it("a new visit on a page whose answer is stored republishes it even under new activity, in order: working, idle, results, with no snapshot", async () => {
+  it("with nothing shown (an empty answer is never remembered), a stored answer for the same inputs is republished through working, idle, results, with no snapshot", async () => {
     const cache = createJobResumeCache<JobAnswer>({ clock: { now: () => 0 } });
     const h = harness({ resumeCache: cache });
     h.settle();
-    h.agent.calls[0]!.answer(ok(["c3"]));
+    h.agent.calls[0]!.answer({ status: "empty" });
     await flush();
     const releases = h.releases.length;
-    // The user has read another issue since: the page's answer still comes back.
-    h.world.activity = [{ ...ISSUE, title: "Newer issue" }, ISSUE];
-    h.world.visit = { ...h.world.visit!, epoch: 4 } as ActiveVisit;
-    h.scheduler.onVisitChanged();
+    h.go("/billing", 4);
+    expect(h.states().at(-1)).toBe("idle");
     h.settle();
     await flush();
     expect(h.agent.calls).toHaveLength(1);
-    expect(h.states().slice(-3)).toEqual(["working:job2", "idle", "results:ok:job2"]);
-    expect(h.frames.at(-1)).toMatchObject({ type: "results", status: "ok", jobId: "job2", items: [{ candidateId: "c3" }] });
+    expect(h.states().slice(-3)).toEqual(["working:job2", "idle", "results:empty:job2"]);
     expect(h.named("job_finished").at(-1)).toMatchObject({ cached: true });
     // A republished answer takes no snapshot, so it carries no job token.
     expect(h.releases).toHaveLength(releases);
     expect(h.registry.size).toBe(0);
+    // The user has read another issue since: the inputs changed, so the model runs, visibly.
+    h.world.activity = [{ ...ISSUE, title: "Newer issue" }, ISSUE];
+    h.go("/billing", 5);
+    h.settle();
+    expect(h.agent.calls).toHaveLength(2);
+    expect(h.states().slice(-2)).toEqual(["idle", "working:job3"]);
   });
 
   // The key alone keeps the answers apart. The profile watcher also clears
@@ -911,24 +921,23 @@ describe("job scheduler: resume cache", () => {
     expect(h.named("job_finished").at(-1)).toMatchObject({ cached: true });
   });
 
-  it("an answer is reused for the same key, through the same order; extra user tools never reuse a browser-only answer", async () => {
+  it("an answer is reused for the same key: the remembered links show at the visit start and the settle does nothing; extra user tools never reuse a browser-only answer", async () => {
     const cache = createJobResumeCache<JobAnswer>({ clock: { now: () => 0 } });
     const h = harness({ resumeCache: cache });
     h.settle();
     h.agent.calls[0]!.answer(ok(["c0"]));
     await flush();
-    // Back to the same page (a new visit epoch, same key): no second model call.
-    h.world.visit = { ...h.world.visit!, epoch: 4 } as ActiveVisit;
-    h.scheduler.onVisitChanged();
+    // Back to the same page (a new visit epoch, same key): no second model call, no state frame after the visit's idle.
+    h.go("/billing", 4);
     h.settle();
     expect(h.agent.calls).toHaveLength(1);
-    expect(h.states().slice(-3)).toEqual(["working:job2", "idle", "results:ok:job2"]);
-    expect(h.named("job_finished").at(-1)).toMatchObject({ cached: true });
-    // Another catalog is another key.
-    h.world.visit = { ...h.world.visit!, epoch: 5 } as ActiveVisit;
-    h.scheduler.onVisitChanged();
+    expect(h.states().slice(-2)).toEqual(["idle", "results:ok:job2"]);
+    expect(h.named("job_skipped").at(-1)).toEqual({ epoch: 4, reason: "fresh" });
+    // Another catalog is another key: a quiet re-check.
+    h.go("/billing", 5);
     h.settle(h.clock.t, catalog(CANDIDATES, "cat-v2"));
     expect(h.agent.calls).toHaveLength(2);
+    expect(h.named("job_started").at(-1)).toMatchObject({ quiet: true });
 
     const toolsCache = createJobResumeCache<JobAnswer>({ clock: { now: () => 0 } });
     const t = harness({ resumeCache: toolsCache, profile: { fingerprint: "fp-1", toolsRevision: 2, hasUserTools: true } });
@@ -944,10 +953,7 @@ describe("job scheduler: resume cache", () => {
 
 describe("job scheduler: suggestions stick to their page (issue 18)", () => {
   const MIN = 60_000;
-  const go = (h: ReturnType<typeof harness>, path: string, epoch: number): void => {
-    h.world.visit = { ...h.world.visit!, url: `${ORIGIN}${path}`, epoch } as ActiveVisit;
-    h.scheduler.onVisitChanged();
-  };
+  const go = (h: ReturnType<typeof harness>, path: string, epoch: number): void => h.go(path, epoch);
 
   it("a page opened from Scout's links starts no job and publishes nothing for 15 min; onward navigation is a normal visit", async () => {
     const h = harness({ withResumeCache: true });
@@ -978,7 +984,7 @@ describe("job scheduler: suggestions stick to their page (issue 18)", () => {
     expect(JSON.stringify(h.events)).not.toContain("://");
   });
 
-  it("A → B for 5 min → A republishes A's answer with no job, its window counted from when A was left; after 16 min on B a job runs", async () => {
+  it("A → B for 5 min → A shows A's links at once and runs no job, its window counted from when A was left; after 16 min on B a quiet job runs", async () => {
     const h = harness({ withResumeCache: true });
     h.settle();
     h.agent.calls[0]!.answer(ok(["c2"]));
@@ -986,26 +992,28 @@ describe("job scheduler: suggestions stick to their page (issue 18)", () => {
     // 12 min on A, then 5 min on B: 17 min since the answer, 5 since A was left.
     h.clock.t += 12 * MIN;
     go(h, "/b", 4);
-    h.world.activity = [{ ...ISSUE, text: "read while on B" }];
     h.clock.t += 5 * MIN;
     go(h, "/billing", 5);
+    expect(h.states().slice(-2)).toEqual(["idle", "results:ok:job2"]);
+    expect(h.frames.at(-1)).toMatchObject({ type: "results", status: "ok", items: [{ candidateId: "c2" }] });
+    expect(h.named("job_finished").at(-1)).toMatchObject({ restored: true, termination: "not_launched" });
     h.settle();
     await flush();
     expect(h.agent.calls).toHaveLength(1);
-    expect(h.states().slice(-3)).toEqual(["working:job2", "idle", "results:ok:job2"]);
-    expect(h.frames.at(-1)).toMatchObject({ type: "results", status: "ok", items: [{ candidateId: "c2" }] });
-    expect(h.named("job_finished").at(-1)).toMatchObject({ cached: true });
-    // A republished answer's links resolve like any other.
+    expect(h.states().slice(-2)).toEqual(["idle", "results:ok:job2"]);
+    // A restored answer's links resolve like any other.
     expect(h.results.resolveLink({ coreInstanceId: CORE, visitEpoch: 5, jobId: "job2", candidateId: "c2" })).toEqual({ ok: true, href: `${ORIGIN}/c` });
-    // A → B for 16 min → A: a job.
+    // A → B for 16 min → A: the links at once, then a quiet job.
     go(h, "/b", 6);
     h.clock.t += 16 * MIN;
     go(h, "/billing", 7);
     h.settle();
     expect(h.agent.calls).toHaveLength(2);
+    expect(h.named("job_started").at(-1)).toMatchObject({ quiet: true });
+    expect(h.states().slice(-2)).toEqual(["idle", "results:ok:job3"]);
   });
 
-  it("a page read for longer than the window keeps its answer: A for 20 min → B → A republishes", async () => {
+  it("a page read for longer than the window keeps its fresh answer: A for 20 min → B → A shows A's links and runs no job", async () => {
     const h = harness({ withResumeCache: true });
     h.settle();
     h.agent.calls[0]!.answer(ok(["c2"]));
@@ -1020,6 +1028,7 @@ describe("job scheduler: suggestions stick to their page (issue 18)", () => {
     h.settle();
     await flush();
     expect(h.agent.calls).toHaveLength(2);
+    expect(h.states().slice(-2)).toEqual(["idle", "results:ok:job3"]);
     expect(h.frames.at(-1)).toMatchObject({ type: "results", status: "ok", items: [{ candidateId: "c2" }] });
   });
 
@@ -1070,6 +1079,36 @@ describe("job scheduler: suggestions stick to their page (issue 18)", () => {
         h.scheduler.onPermissionsChanged();
       },
     ],
+  ])("%s forgets the page's links and its fresh answer: the next visit shows nothing and runs a visible job", async (_name, change) => {
+    const rev = { n: 0 };
+    const h = harness({ withResumeCache: true, approvalRevision: () => rev.n });
+    h.settle();
+    h.agent.calls[0]!.answer(ok(["c0"]));
+    await flush();
+    go(h, "/b", 4);
+    change(h, rev);
+    go(h, "/billing", 5);
+    expect(h.states().at(-1)).toBe("idle");
+    h.settle();
+    expect(h.agent.calls).toHaveLength(2);
+    expect(h.states().slice(-2)).toEqual(["idle", "working:job2"]);
+  });
+
+  it("suggestions switched off forget the page's links: back on, the next visit shows nothing until its visible republish", async () => {
+    const h = harness({ withResumeCache: true });
+    h.settle();
+    h.agent.calls[0]!.answer(ok(["c0"]));
+    await flush();
+    go(h, "/b", 4);
+    h.scheduler.onDestinationsChanged([]);
+    h.scheduler.onDestinationsChanged(["docs.stripe.com"]);
+    go(h, "/billing", 5);
+    expect(h.states().at(-1)).toBe("idle");
+    h.settle();
+    expect(h.states().slice(-4)).toEqual(["idle", "working:job2", "idle", "results:ok:job2"]);
+  });
+
+  it.each<[string, (h: ReturnType<typeof harness>, rev: { n: number }) => void]>([
     [
       "a revoked resource",
       // The store bumps its approval revision on a revoke; with no job running, the scheduler's hook has nothing to cancel.
@@ -1079,7 +1118,7 @@ describe("job scheduler: suggestions stick to their page (issue 18)", () => {
       },
     ],
     ["a profile change", (h) => h.scheduler.onProfileChanged("fp-2")],
-  ])("%s still clears the page's stored answer: the next visit runs a job", async (_name, change) => {
+  ])("%s keeps the page's links: the next visit shows them at once and re-checks quietly", async (_name, change) => {
     const rev = { n: 0 };
     const h = harness({ withResumeCache: true, approvalRevision: () => rev.n });
     h.settle();
@@ -1090,6 +1129,221 @@ describe("job scheduler: suggestions stick to their page (issue 18)", () => {
     go(h, "/billing", 5);
     h.settle();
     expect(h.agent.calls).toHaveLength(2);
+    expect(h.states().slice(-2)).toEqual(["idle", "results:ok:job2"]);
+    expect(h.named("job_started").at(-1)).toMatchObject({ quiet: true });
     expect(h.named("job_finished").some((f) => f.cached === true)).toBe(false);
+  });
+});
+
+describe("job scheduler: a page keeps its links while Scout re-checks quietly", () => {
+  const MIN = 60_000;
+  const NEWER: StoredActivity = { ...ISSUE, url: "https://linear.app/acme/issue/ENG-2", title: "Another issue", revision: 2 };
+  const link = (visitEpoch: number, jobId: string, candidateId = "c0") => ({ coreInstanceId: CORE, visitEpoch, jobId, candidateId });
+
+  /** A answered (c0, c1), then B, then back to A after `away` ms with `read` the activity by then. */
+  async function returnToA(read: StoredActivity[] | null, away = MIN, overrides: Parameters<typeof harness>[0] = {}) {
+    const h = harness({ withResumeCache: true, ...overrides });
+    h.settle();
+    h.agent.calls[0]!.answer(ok(["c0", "c1"]));
+    await flush();
+    h.go("/b", 4);
+    if (read !== null) h.world.activity = read;
+    h.clock.t += away;
+    h.go("/billing", 5);
+    return h;
+  }
+
+  it("A → B → A within 15 min, activity unchanged: A's links at its visit start, no state frame, no job", async () => {
+    const h = await returnToA(null);
+    const shownAt = h.frames.length;
+    expect(h.states().slice(-2)).toEqual(["idle", "results:ok:job2"]);
+    expect(h.frames.at(-1)).toMatchObject({ type: "results", status: "ok", visitEpoch: 5, items: [{ candidateId: "c0" }, { candidateId: "c1" }] });
+    expect(h.results.resolveLink(link(5, "job2"))).toEqual({ ok: true, href: `${ORIGIN}/a` });
+    h.settle();
+    await flush();
+    expect(h.agent.calls).toHaveLength(1);
+    expect(h.frames.slice(shownAt)).toEqual([]);
+    expect(h.named("job_skipped").at(-1)).toEqual({ epoch: 5, reason: "fresh" });
+    expect(h.named("job_started")).toHaveLength(1);
+  });
+
+  it("A → read another page → A: the links at once, then a quiet job with no state frames, on the same snapshot rules", async () => {
+    const h = await returnToA([NEWER, ISSUE]);
+    const shownAt = h.frames.length;
+    h.settle();
+    expect(h.agent.calls).toHaveLength(2);
+    expect(h.agent.calls[1]!.options.activity?.map((a) => a.title)).toEqual([NEWER.title, ISSUE.title]);
+    expect(h.named("job_started").at(-1)).toMatchObject({ epoch: 5, quiet: true });
+    expect(h.frames.slice(shownAt)).toEqual([]);
+    // The remembered links stay clickable while it runs.
+    expect(h.results.resolveLink(link(5, "job2"))).toEqual({ ok: true, href: `${ORIGIN}/a` });
+  });
+
+  it("a quiet ok with other picks replaces the links in place (no state frame); the old links are then stale, and the page remembers the new ones", async () => {
+    const h = await returnToA([NEWER, ISSUE]);
+    const shownAt = h.frames.length;
+    h.settle();
+    h.agent.calls[1]!.answer(ok(["c2"]));
+    await flush();
+    expect(h.states().slice(shownAt - 2)).toEqual(["idle", "results:ok:job2", "results:ok:job3"]);
+    expect(h.frames.at(-1)).toMatchObject({ type: "results", status: "ok", jobId: "job3", items: [{ candidateId: "c2" }] });
+    expect(h.results.resolveLink(link(5, "job2"))).toEqual({ ok: false, code: "stale_revision" });
+    expect(h.results.resolveLink(link(5, "job3", "c2"))).toEqual({ ok: true, href: `${ORIGIN}/c` });
+    expect(h.named("job_finished").at(-1)).toMatchObject({ status: "ok", quiet: true });
+    expect(h.named("job_finished").at(-1)).not.toHaveProperty("kept");
+    // Back again with the same inputs: the new links, at once, and no job.
+    h.go("/b", 6);
+    h.go("/billing", 7);
+    h.settle();
+    expect(h.agent.calls).toHaveLength(2);
+    expect(h.frames.at(-1)).toMatchObject({ type: "results", visitEpoch: 7, items: [{ candidateId: "c2" }] });
+  });
+
+  it.each<[string, (h: ReturnType<typeof harness>) => void]>([
+    ["an ok with the same picks (other reasons)", (h) => h.agent.calls[1]!.answer({ status: "ok", items: [{ id: "c0", reason: "new" }, { id: "c1", reason: "new" }] })],
+    ["an empty", (h) => h.agent.calls[1]!.answer({ status: "empty" })],
+    ["an error", (h) => h.agent.calls[1]!.answer({ status: "error", reason: "invalid_output" })],
+    [
+      "a cancel with no replacement left",
+      (h) => {
+        h.clock.t += 30_000;
+        h.scheduler.onProfileChanged("fp-2");
+      },
+    ],
+  ])("a quiet job ending in %s publishes nothing and the remembered links still resolve", async (_name, end) => {
+    const h = await returnToA([NEWER, ISSUE]);
+    const shownAt = h.frames.length;
+    h.settle();
+    end(h);
+    await flush();
+    expect(h.scheduler.running).toBeNull();
+    expect(h.frames.slice(shownAt)).toEqual([]);
+    expect(h.results.current()).toMatchObject({ jobId: "job2", items: [{ candidateId: "c0", reason: "fits c0" }, { candidateId: "c1" }] });
+    expect(h.results.resolveLink(link(5, "job2"))).toEqual({ ok: true, href: `${ORIGIN}/a` });
+    expect(h.named("job_finished").at(-1)).toMatchObject({ quiet: true, kept: true });
+    // A late publish of the abandoned job is refused.
+    expect(h.results.publish({ coreInstanceId: CORE, visitEpoch: 5, origin: ORIGIN, jobId: "job3", status: "empty" })).toEqual({ ok: false, code: "stale_job" });
+  });
+
+  it("a quiet job's ok or empty is fresh: the next return with the same inputs runs no job", async () => {
+    const h = await returnToA([NEWER, ISSUE]);
+    h.settle();
+    h.agent.calls[1]!.answer({ status: "empty" });
+    await flush();
+    h.go("/b", 6);
+    h.go("/billing", 7);
+    h.settle();
+    expect(h.agent.calls).toHaveLength(2);
+    expect(h.frames.at(-1)).toMatchObject({ type: "results", visitEpoch: 7, items: [{ candidateId: "c0" }, { candidateId: "c1" }] });
+    expect(h.named("job_skipped").at(-1)).toEqual({ epoch: 7, reason: "fresh" });
+  });
+
+  it("a quiet job superseded by new activity is replaced by another quiet job; a discard keeps the links", async () => {
+    const h = await returnToA([NEWER, ISSUE]);
+    const shownAt = h.frames.length;
+    h.settle();
+    h.world.activity = [{ ...NEWER, title: "Newest", revision: 3 }, NEWER, ISSUE];
+    h.scheduler.onActivityAccepted(3);
+    await flush();
+    expect(h.agent.calls).toHaveLength(3);
+    expect(h.named("job_started").at(-1)).toMatchObject({ replacement: true, quiet: true });
+    h.world.grantRevision = 9; // moved unannounced: the answer is discarded
+    h.agent.calls[2]!.answer(ok(["c3"]));
+    await flush();
+    expect(h.named("job_discarded").at(-1)).toMatchObject({ stage: "agent", why: "grant", quiet: true, kept: true });
+    expect(h.frames.slice(shownAt)).toEqual([]);
+    expect(h.results.resolveLink(link(5, "job2"))).toEqual({ ok: true, href: `${ORIGIN}/a` });
+  });
+
+  it("A left for 20 min: the remembered links show at once and a quiet job runs", async () => {
+    const h = await returnToA(null, 20 * MIN);
+    const shownAt = h.frames.length;
+    expect(h.states().slice(-2)).toEqual(["idle", "results:ok:job2"]);
+    h.settle();
+    expect(h.agent.calls).toHaveLength(2);
+    expect(h.named("job_started").at(-1)).toMatchObject({ quiet: true });
+    expect(h.frames.slice(shownAt)).toEqual([]);
+  });
+
+  it("approvals that change while the first job runs (2026-10-10): on return the links show at once and a quiet job runs, no blank, no dots", async () => {
+    const rev = { n: 1 };
+    const h = harness({ withResumeCache: true, approvalRevision: () => rev.n });
+    h.settle();
+    // Discovery auto-approves a new agent-file version while the job runs.
+    rev.n = 2;
+    h.agent.calls[0]!.answer(ok(["c0"]));
+    await flush();
+    h.go("/b", 4);
+    h.go("/billing", 5);
+    const shownAt = h.frames.length;
+    expect(h.states().slice(-2)).toEqual(["idle", "results:ok:job2"]);
+    h.settle();
+    expect(h.agent.calls).toHaveLength(2);
+    expect(h.named("job_started").at(-1)).toMatchObject({ quiet: true });
+    expect(h.frames.slice(shownAt)).toEqual([]);
+  });
+
+  it("capture withdrawn forgets only the links that saw activity", async () => {
+    const h = harness({ withResumeCache: true });
+    h.settle();
+    h.agent.calls[0]!.answer(ok(["c0"]));
+    await flush();
+    h.world.grant = false;
+    h.go("/b", 4);
+    h.settle();
+    h.agent.calls[1]!.answer(ok(["c1"]));
+    await flush();
+    h.go("/c", 5);
+    h.world.capture = false;
+    h.scheduler.onPermissionsChanged();
+    h.go("/billing", 6);
+    expect(h.states().at(-1)).toBe("idle");
+    h.go("/b", 7);
+    expect(h.states().slice(-2)).toEqual(["idle", "results:ok:job3"]);
+    expect(h.frames.at(-1)).toMatchObject({ items: [{ candidateId: "c1" }] });
+  });
+
+  it("nothing is restored for a page Scout opened from its links, a host with suggestions off, or an origin not permitted", async () => {
+    const h = harness({ withResumeCache: true });
+    h.world.visit = { ...h.world.visit!, url: `${ORIGIN}/a` } as ActiveVisit;
+    h.settle();
+    h.agent.calls[0]!.answer(ok(["c1"]));
+    await flush();
+    h.go("/billing", 4);
+    h.settle();
+    h.agent.calls[1]!.answer(ok(["c0"]));
+    await flush();
+    // The click opens /a, which has remembered links of its own: nothing shown, no job, for 15 min.
+    expect(h.results.resolveLink(link(4, "job2"))).toEqual({ ok: true, href: `${ORIGIN}/a` });
+    h.go("/a", 5);
+    const at = h.frames.length;
+    h.settle();
+    await flush();
+    expect(h.frames.slice(at)).toEqual([]);
+    expect(h.agent.calls).toHaveLength(2);
+    expect(h.named("job_skipped").at(-1)).toEqual({ epoch: 5, reason: "opened_by_scout" });
+
+    const off = await returnToA(null, MIN, { destinations: ["docs.stripe.com"] });
+    off.go("/b", 6);
+    off.scheduler.onDestinationsChanged([]);
+    off.go("/billing", 7);
+    expect(off.states().at(-1)).toBe("idle");
+
+    const unpermitted = await returnToA(null);
+    unpermitted.go("/b", 6);
+    unpermitted.world.permitted.delete(ORIGIN);
+    unpermitted.go("/billing", 7);
+    expect(unpermitted.states().at(-1)).toBe("idle");
+  });
+
+  it("diagnostics stay scalar: no URL, title or reason", async () => {
+    const h = await returnToA([NEWER, ISSUE]);
+    h.settle();
+    h.agent.calls[1]!.answer(ok(["c2"]));
+    await flush();
+    expect(h.named("job_finished").find((f) => f.restored === true)).toEqual({ status: "ok", termination: "not_launched", durationMs: 0, epoch: 5, restored: true });
+    expect(JSON.stringify(h.events)).not.toContain("://");
+    expect(JSON.stringify(h.events)).not.toContain("fits");
+    expect(JSON.stringify(h.events)).not.toContain("Title");
   });
 });

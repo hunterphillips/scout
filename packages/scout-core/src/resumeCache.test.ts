@@ -15,15 +15,15 @@ describe("job resume cache", () => {
     ...extra,
   });
 
-  it("reuses an answer for the same key under 15 min (the fragment and the activity ignored); every other key field counts", () => {
+  it("reuses an answer for the same key under 15 min (the fragment ignored); every other key field counts, the activity too", () => {
     expect(RESUME_TTL_MS).toBe(15 * 60 * 1000);
     const clock = { t: 0, now: () => clock.t };
     const cache = createJobResumeCache<string>({ clock });
     cache.store(key(), { result: "answer", browserOnly: false });
     expect(cache.restore(key({ url: "https://docs.example.com/billing" }), { hasUserTools: false })).toBe("answer");
-    // The user has been reading since: other activity still gets the page's answer back.
-    expect(cache.restore(key({ activityHash: activityHash([]) }), { hasUserTools: false })).toBe("answer");
     for (const changed of [
+      // The user has read something else since: the answer no longer has the job's inputs.
+      { activityHash: activityHash([]) },
       { coreInstanceId: "core-2" },
       { origin: "https://docs2.example.com" },
       { url: "https://docs.example.com/other" },
@@ -51,12 +51,15 @@ describe("job resume cache", () => {
     expect(cache.size).toBe(1);
   });
 
-  it("one entry per page and inputs: a later answer for the same page under other activity replaces it", () => {
+  it("one entry per page and inputs: a later answer under the same inputs replaces it; under other activity it is another entry", () => {
     const cache = createJobResumeCache<string>({ clock: { now: () => 0 } });
     cache.store(key(), { result: "a", browserOnly: false });
-    cache.store(key({ activityHash: activityHash([]) }), { result: "b", browserOnly: false });
+    cache.store(key({ url: "https://docs.example.com/billing#other" }), { result: "a2", browserOnly: false });
     expect(cache.size).toBe(1);
-    expect(cache.restore(key(), { hasUserTools: false })).toBe("b");
+    cache.store(key({ activityHash: activityHash([]) }), { result: "b", browserOnly: false });
+    expect(cache.size).toBe(2);
+    expect(cache.restore(key(), { hasUserTools: false })).toBe("a2");
+    expect(cache.restore(key({ activityHash: activityHash([]) }), { hasUserTools: false })).toBe("b");
   });
 
   it("show() holds the shown page's entries (fragment ignored) and restarts their window when it stops being shown; other pages age", () => {
@@ -85,7 +88,7 @@ describe("job resume cache", () => {
     expect(cache.size).toBe(2);
     cache.dropWhere((e) => e.hadActivity);
     expect(cache.size).toBe(1);
-    expect(cache.restore(key({ url: "https://docs.example.com/plain" }), { hasUserTools: false })).toBe("p");
+    expect(cache.restore(key({ url: "https://docs.example.com/plain", activityHash: activityHash([]) }), { hasUserTools: false })).toBe("p");
   });
 
   it("holds at most RESUME_MAX_ENTRIES entries, evicting the oldest-stored; re-storing a key refreshes its order", () => {
