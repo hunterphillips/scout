@@ -124,7 +124,8 @@ and reads a frozen snapshot of its visit instead.
   switch in Settings, off by default.
 - A page's remembered links and their reasons stay in the core's memory until the core
   restarts or Scout pauses. Losing a site's permission, or turning its suggestions off,
-  drops that site's. Withdrawing page capture drops the links built from recent activity.
+  drops that site's. Withdrawing page capture, or the agent's read of browser context, drops the links built
+  from recent activity.
   Page text still leaves the activity buffer after 15 min.
 
 ## Integration seam

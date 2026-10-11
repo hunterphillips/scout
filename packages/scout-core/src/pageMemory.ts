@@ -4,9 +4,10 @@
 // entry per page, the latest answer wins. Unlike the resume cache (resumeCache.ts) nothing here
 // is matched against the job's inputs and nothing ages: an entry stays until the core stops,
 // Scout pauses (`clear`), or the scheduler drops it (`dropWhere`: its origin loses its
-// permission or its suggestions switch, or page capture is withdrawn and the answer saw
-// activity). An `empty` answer is never remembered: there is nothing to show. In memory only;
-// at most PAGE_MEMORY_MAX pages, storing past it evicts the oldest-stored.
+// permission or its suggestions switch, or page capture or the browser-context grant is
+// withdrawn and the answer saw activity). An `empty` answer is never remembered: there is
+// nothing to show. In memory only; at most PAGE_MEMORY_MAX pages, storing past it evicts the
+// oldest-stored.
 
 /** Upper bound on remembered pages. */
 export const PAGE_MEMORY_MAX = 32;

@@ -90,8 +90,8 @@
 // `open_link`) gets no job of its own and no remembered links for OPENED_BY_SCOUT_TTL_MS: its
 // settle is `job_skipped {reason: "opened_by_scout"}` and publishes nothing. Pause clears both
 // stores; losing an origin's permission drops that origin's entries from both; page capture
-// withdrawn drops those that saw activity from both; a host taken off the destinations drops
-// its page memory. A profile change keeps page memory (wiring/jobs.ts clears the resume cache).
+// withdrawn drops those that saw activity from both, and the browser-context grant turned off
+// drops them from page memory; a host taken off the destinations drops its page memory. A profile change keeps page memory (wiring/jobs.ts clears the resume cache).
 //
 // Diagnostics (scalars only, never reasons, titles, URLs or prompts): job_started, job_finished,
 // job_cancelled, job_discarded, job_skipped, job_replaced, verify. A quiet job's job_started,
@@ -671,6 +671,8 @@ export function createJobScheduler(options: JobSchedulerOptions): JobScheduler {
       relevantChange("superseded");
     },
     onGrantChanged(enabled) {
+      // Links built from what the user read go with the agent's view of it.
+      if (!enabled) memory.dropWhere((e) => e.hadActivity);
       const job = running;
       if (job === null || job.cancelled !== null) return;
       if (!enabled && job.hadActivity) return relevantChange("revoked");

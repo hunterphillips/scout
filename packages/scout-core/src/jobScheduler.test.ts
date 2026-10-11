@@ -1032,6 +1032,27 @@ describe("job scheduler: suggestions stick to their page (issue 18)", () => {
     expect(h.frames.at(-1)).toMatchObject({ type: "results", status: "ok", items: [{ candidateId: "c2" }] });
   });
 
+  it("the browser-context grant turned off forgets remembered links built from activity, and keeps those built without it", async () => {
+    const h = harness({ withResumeCache: true });
+    h.settle();
+    h.agent.calls[0]!.answer(ok(["c0"]));
+    await flush();
+    // B's job saw no activity.
+    h.world.grant = false;
+    go(h, "/b", 4);
+    h.settle();
+    h.agent.calls[1]!.answer(ok(["c1"]));
+    await flush();
+    h.world.grant = true;
+    go(h, "/c", 5);
+    h.world.grant = false;
+    h.scheduler.onGrantChanged(false);
+    go(h, "/billing", 6);
+    expect(h.named("job_finished").filter((f) => f.restored === true)).toHaveLength(0);
+    go(h, "/b", 7);
+    expect(h.frames.at(-1)).toMatchObject({ type: "results", status: "ok", items: [{ candidateId: "c1" }] });
+  });
+
   it("issue capture withdrawn drops answers built from issue text, and keeps those built without it", async () => {
     const h = harness({ withResumeCache: true });
     h.settle();
