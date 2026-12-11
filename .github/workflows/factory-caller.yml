@@ -5,9 +5,11 @@ name: factory
 run-name: "${{ github.event_name == 'workflow_run' && format('factory monitor {0}', github.event.workflow_run.name) || format('factory #{0}', inputs.issue_number || github.event.issue.number) }}"
 on:
   issues:
-    types: [opened, labeled]
+    types: [opened, labeled, unlabeled]
   # The factory starts work by dispatch: triage on a gate pass, the next part
-  # of a split issue. Its own label events start nothing.
+  # of a split issue. Its own label events start nothing. Two label changes
+  # made by a person do: adding ready-for-agent, and removing needs-info,
+  # which re-triages the issue.
   workflow_dispatch:
     inputs:
       issue_number:
@@ -30,8 +32,9 @@ jobs:
   triage:
     if: >-
       github.repository == 'hunterphillips/scout' &&
-      github.event_name == 'issues' && github.event.action == 'opened' &&
-      github.actor != 'claude[bot]' &&
+      github.event_name == 'issues' && github.actor != 'claude[bot]' && (
+      github.event.action == 'opened' || (
+      github.event.action == 'unlabeled' && github.event.label.name == 'needs-info')) &&
       !contains(github.event.issue.labels.*.name, 'ready-for-agent') &&
       !contains(github.event.issue.labels.*.name, 'in-progress')
     uses: hunterphillips/agent-harness/.github/workflows/factory.yml@main
